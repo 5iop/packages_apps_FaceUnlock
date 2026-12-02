@@ -13,19 +13,21 @@ import android.hardware.biometrics.BiometricFaceConstants
 import android.hardware.camera2.CameraManager
 import android.os.*
 import android.util.Log
+import android.util.SparseArray
 import androidx.core.content.ContextCompat
 
 import co.aospa.sense.controller.FaceAuthenticationController
 import co.aospa.sense.controller.FaceEnrollController
 import co.aospa.sense.camera.CameraUtil
 import co.aospa.sense.util.Constants
+import co.aospa.sense.util.FaceIdCodec
+import co.aospa.sense.util.FaceTemplateRegistry
 import co.aospa.sense.util.PreferenceHelper
 import co.aospa.sense.util.SenseUserContext
 import co.aospa.sense.util.Util
 import co.aospa.sense.vendor.Vendor
 import co.aospa.sense.vendor.VendorImpl
 
-import java.lang.StringBuilder
 import java.util.*
 
 import vendor.aospa.biometrics.face.ISenseService
@@ -38,12 +40,14 @@ class SenseService : Service() {
     private var mAlarmManager: AlarmManager? = null
     private var mCameraAuthController: FaceAuthenticationController? = null
     private var mCameraEnrollController: FaceEnrollController? = null
+    private var mEnrollCallback: FaceEnrollController.CameraCallback? = null
     private var mCameraManager: CameraManager? = null
-    private var mSenseReceiver: ISenseServiceReceiver? = null
-    private lateinit var mUserContext: Context
+    private var mUserContext: Context = this
     private var mPreferenceHelper: PreferenceHelper? = null
+    private var mRegistry: FaceTemplateRegistry? = null
     private var mVendorImpl: Vendor? = null
     private val mUserStates = mutableMapOf<Int, UserState>()
+    private val mReceivers = SparseArray<ISenseServiceReceiver>()
     private var mIsVendorInit = false
     private var mCameraId = 0
     private var mChallengeCount = 0
@@ -52,14 +56,26 @@ class SenseService : Service() {
     private var mAuthenticationErrorThrottleCount = 0
     private var mLockoutType = LOCKOUT_TYPE_DISABLED
     private var mChallenge: Long = 0
-    private var mEnrollToken: ByteArray? = null
     private var mOnIdleTimer = false
     private var mOnLockoutTimer = false
     private var mUserUnlocked = false
     private var mIsAuthenticated = false
 
+    /**
+     * Bumped on every user switch. Camera callbacks carry the generation they were created in so
+     * a request of the previous user can never report into the account that is active now.
+     */
+    private var mGeneration = 0
+
+    /** Bumped for every enroll and authenticate request, see [RequestContext]. */
+    private var mRequestSequence = 0
+    private var mActiveRequest = 0
+
     private val mLockoutLock = Any()
     private val mAuthErrorLock = Any()
+
+    /** Identifies the user and the single enroll or authenticate request a callback belongs to. */
+    private data class RequestContext(val userId: Int, val generation: Int, val requestId: Int)
 
     private data class UserState(
         var authenticationErrorCount: Int = 0,
@@ -106,11 +122,17 @@ class SenseService : Service() {
         object : CameraManager.AvailabilityCallback() {
             override fun onCameraAvailable(cameraId: String) {
                 super.onCameraAvailable(cameraId)
-                if (mCameraId == cameraId.toInt() && mIsAuthenticated) {
-                    mCameraManager!!.unregisterAvailabilityCallback(this)
-                    mIsAuthenticated = false
-                    onAuthenticated()
+                if (mCameraId != cameraId.toInt() || !mIsAuthenticated) {
+                    return
                 }
+                val context = mActiveAuthContext
+                if (context == null) {
+                    Log.w(TAG, "Authenticated without an active request, ignoring")
+                    return
+                }
+                unregisterCameraAvailabilityCallback()
+                mIsAuthenticated = false
+                onAuthenticated(context)
             }
 
             override fun onCameraUnavailable(cameraId: String) {
@@ -118,150 +140,19 @@ class SenseService : Service() {
             }
         }
 
-    private val mCameraAuthControllerCallback: FaceAuthenticationController.ServiceCallback =
-        object : FaceAuthenticationController.ServiceCallback {
-            override fun handlePreviewData(data: ByteArray?, width: Int, height: Int): Int {
-                val imageData = IntArray(20)
-                if (Util.IS_DEBUG_LOGGING) {
-                    Log.d(TAG, "handleData start")
-                }
-                val result = mVendorImpl!!.compare(data, width, height, 0, true, true, imageData)
-                if (Util.IS_DEBUG_LOGGING) Log.d(
-                    TAG, "handlePreviewData result = " + result +
-                            " run: fake = " + imageData[0] + ", low = " + imageData[1] +
-                            ", compare score:" + imageData[2] + " live score:" + imageData[3].toDouble() / 100.0
-                )
-                synchronized(this) {
-                    if (mCameraAuthController == null) {
-                        return -1
-                    }
-                    if (result == 0) {
-                        mIsAuthenticated = true
-                        mCameraAuthController!!.stop()
-                    }
-                }
-                return result
-            }
+    private var mActiveAuthContext: RequestContext? = null
+    private var mCameraCallbackRegistered = false
 
-            override fun setDetectArea(size: Camera.Size?) {
-                mVendorImpl!!.setDetectArea(0, 0, size!!.height, size.width)
-            }
-
-            override fun onTimeout(withFace: Boolean) {
-                if (Util.IS_DEBUG_LOGGING) Log.d(TAG, "onTimeout, withFace=$withFace")
-                try {
-                    if (withFace) {
-                        increaseAndCheckLockout()
-                    }
-                    if (mLockoutType != LOCKOUT_TYPE_DISABLED) {
-                        sendLockoutError()
-                    } else {
-                        mSenseReceiver?.onAuthenticated(
-                            0, -1, mPreferenceHelper?.getByteArrayValueByKey(
-                                Constants.SHARED_KEY_ENROLL_TOKEN
-                            )
-                        )
-                    }
-                    stopAuthentication()
-                } catch (e: RemoteException) {
-                    e.printStackTrace()
-                }
-                stopAuthentication()
-            }
-
-            override fun onCameraError() {
-                try {
-                    mSenseReceiver?.onError(BiometricFaceConstants.FACE_ERROR_CANCELED, 0)
-                } catch (e: RemoteException) {
-                    e.printStackTrace()
-                }
-                stopAuthentication()
-            }
-        }
-
-    private val mCameraEnrollServiceCallback: FaceEnrollController.CameraCallback = object :
-        FaceEnrollController.CameraCallback {
-        val FEATURE_SIZE = 10000
-        val mImage = ByteArray(40000)
-        val mSavedFeature = ByteArray(FEATURE_SIZE)
-        override fun handleSaveFeatureResult(i: Int) {}
-        override fun onFaceDetected() {}
-        override fun handleSaveFeature(
-            data: ByteArray?,
-            width: Int,
-            height: Int,
-            angle: Int
-        ): Int {
-            val imageData = IntArray(1)
-            val result = mVendorImpl!!.saveFeature(
-                data,
-                width,
-                height,
-                angle,
-                true,
-                mSavedFeature,
-                mImage,
-                imageData
-            )
-            synchronized(this) {
-                if (mCameraEnrollController == null) {
-                    return -1
-                }
-                try {
-                    val faceIds = imageData[0] + 1
-                    if (result == 0) {
-                        val faceId: Int =
-                            mPreferenceHelper!!.getIntValueByKey(Constants.SHARED_KEY_FACE_ID)
-                        if (faceId > 0) {
-                            mVendorImpl!!.deleteFeature(faceId)
-                        }
-                        mPreferenceHelper!!.saveIntValue(Constants.SHARED_KEY_FACE_ID, faceIds)
-                        mPreferenceHelper!!.saveByteArrayValue(
-                            Constants.SHARED_KEY_ENROLL_TOKEN,
-                            mEnrollToken
-                        )
-                        Util.setFaceUnlockAvailable(mUserContext)
-                        stopEnroll()
-                        mSenseReceiver?.onEnrollResult(faceIds, mUserId, 0)
-                    } else if (result == 19) {
-                        mSenseReceiver?.onEnrollResult(faceIds, mUserId, 1)
-                    }
-                } catch (e: RemoteException) {
-                    e.printStackTrace()
-                }
-                return result
-            }
-        }
-
-        override fun setDetectArea(size: Camera.Size?) {
-            mVendorImpl!!.setDetectArea(0, 0, size!!.height, size.width)
-        }
-
-        override fun onTimeout() {
-            try {
-                stopEnroll()
-                mSenseReceiver?.onError(BiometricFaceConstants.FACE_ERROR_TIMEOUT, 0)
-            } catch (e: RemoteException) {
-                e.printStackTrace()
-            }
-        }
-
-        override fun onCameraError() {
-            try {
-                stopEnroll()
-                mSenseReceiver?.onError(BiometricFaceConstants.FACE_ERROR_CANCELED, 0)
-            } catch (e: RemoteException) {
-                e.printStackTrace()
-            }
-        }
-    }
     private var mWorkHandler: FaceHandler? = null
+
     override fun onStartCommand(intent: Intent, flags: Int, startId: Int): Int {
         return START_REDELIVER_INTENT
     }
 
     override fun onBind(intent: Intent): IBinder {
-        val userId = intent.getIntExtra(Intent.EXTRA_USER_ID, UserHandle.USER_SYSTEM)
+        // The framework binds the service as the user it serves and passes the user explicitly.
+        // Fall back to the user this service instance belongs to, never to the system user.
+        val userId = intent.getIntExtra(Intent.EXTRA_USER_ID, Util.getUserId(this))
         if (Util.IS_DEBUG_LOGGING) Log.i(TAG, "onBind for user $userId")
         return SenseServiceWrapper(userId)
     }
@@ -318,9 +209,15 @@ class SenseService : Service() {
         }
 
         val state = mUserStates.getOrPut(userId) { UserState() }
+        mGeneration += 1
+        mActiveRequest = 0
+        mActiveAuthContext = null
         mUserId = userId
         mUserContext = SenseUserContext(this, userId)
         mPreferenceHelper = PreferenceHelper(mUserContext)
+        mRegistry = FaceTemplateRegistry(mUserContext).also { registry ->
+            Log.i(TAG, "User $userId has ${registry.load().size} face template(s)")
+        }
         mVendorImpl = VendorImpl(mUserContext)
         mAuthenticationErrorCount = state.authenticationErrorCount
         mAuthenticationErrorThrottleCount = state.authenticationErrorThrottleCount
@@ -332,10 +229,12 @@ class SenseService : Service() {
         mLockoutTimeoutIntent = timerIntent(ALARM_FAIL_TIMEOUT_LOCKOUT, userId)
         mChallenge = 0
         mChallengeCount = 0
-        mEnrollToken = null
         mIsAuthenticated = false
         mIsVendorInit = false
-        mWorkHandler!!.post { initVendor() }
+        mWorkHandler!!.post {
+            initVendor()
+            dropUnrecordedTemplate(userId)
+        }
     }
 
     private fun timerIntent(action: String, userId: Int): PendingIntent =
@@ -354,27 +253,104 @@ class SenseService : Service() {
         mIsVendorInit = true
     }
 
-    private fun onAuthenticated() {
+    /**
+     * Removes the template of an enrollment that saved a feature but was interrupted before the
+     * record was committed. Without this the vendor engine would accept a face that the framework
+     * does not know about.
+     */
+    private fun dropUnrecordedTemplate(userId: Int) {
+        if (mUserId != userId) {
+            return
+        }
+        val registry = mRegistry ?: return
+        val pending = registry.pendingId()
+        if (pending <= 0) {
+            return
+        }
+        if (registry.contains(pending)) {
+            registry.clearPending()
+            return
+        }
+        Log.w(TAG, "Dropping template $pending of an interrupted enrollment")
+        mVendorImpl!!.deleteFeature(FaceIdCodec.toNativeIndex(pending))
+        registry.clearPending()
+    }
+
+    /** Number of templates per user this build accepts, taken from the framework configuration. */
+    private fun maxTemplatesPerUser(): Int {
+        val max = resources.getInteger(
+            com.android.internal.R.integer.config_faceMaxTemplatesPerUser
+        )
+        return if (max > 0) max else Constants.DEFAULT_MAX_TEMPLATES_PER_USER
+    }
+
+    private fun newRequest(userId: Int): RequestContext {
+        val requestId = ++mRequestSequence
+        mActiveRequest = requestId
+        return RequestContext(userId, mGeneration, requestId)
+    }
+
+    private fun isCurrentRequest(context: RequestContext, caller: String? = null): Boolean {
+        val current = context.userId == mUserId &&
+                context.generation == mGeneration &&
+                context.requestId == mActiveRequest
+        if (!current && caller != null) {
+            Log.d(TAG, "Ignoring stale $caller of user ${context.userId} (active $mUserId)")
+        }
+        return current
+    }
+
+    private fun currentReceiver(): ISenseServiceReceiver? = mReceivers.get(mUserId)
+
+    private fun receiverFor(context: RequestContext): ISenseServiceReceiver? =
+        if (isCurrentRequest(context)) mReceivers.get(context.userId) else null
+
+    private fun unregisterCameraAvailabilityCallback() {
+        if (!mCameraCallbackRegistered) {
+            return
+        }
+        mCameraCallbackRegistered = false
         try {
-            mSenseReceiver?.onAuthenticated(
-                mPreferenceHelper!!.getIntValueByKey(Constants.SHARED_KEY_FACE_ID),
-                mUserId,
-                mPreferenceHelper!!.getByteArrayValueByKey(
-                    Constants.SHARED_KEY_ENROLL_TOKEN
-                )
-            )
+            mCameraManager?.unregisterAvailabilityCallback(mCameraAvailabilityCallback)
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Camera availability callback was not registered", e)
+        }
+    }
+
+    private fun onAuthenticated(context: RequestContext) {
+        val registry = mRegistry
+        if (registry == null || registry.isEmpty()) {
+            Log.e(TAG, "Matched a face but no template is recorded, refusing the result")
+            try {
+                receiverFor(context)?.onError(BiometricFaceConstants.FACE_ERROR_UNABLE_TO_PROCESS, 0)
+            } catch (e: RemoteException) {
+                e.printStackTrace()
+            }
+            stopAuthentication()
+            return
+        }
+        try {
+            val receiver = receiverFor(context)
+            val biometricId = registry.representativeId()
+            val token = mPreferenceHelper!!.getByteArrayValueByKey(Constants.SHARED_KEY_ENROLL_TOKEN)
             resetLockoutCount()
             stopAuthentication()
+            receiver?.onAuthenticated(biometricId, context.userId, token)
         } catch (e: RemoteException) {
             e.printStackTrace()
         }
     }
 
     private fun stopEnroll() {
-        mCameraEnrollController?.stop(mCameraEnrollServiceCallback)
+        val controller = mCameraEnrollController ?: return
+        val callback = mEnrollCallback
         mCameraEnrollController = null
-        mEnrollToken = null
+        mEnrollCallback = null
+        if (callback != null) {
+            controller.stop(callback)
+        }
         mVendorImpl!!.saveFeatureStop()
+        mActiveRequest = 0
     }
 
     private fun stopAuthentication() {
@@ -383,12 +359,14 @@ class SenseService : Service() {
             mCameraAuthController = null
         }
         mVendorImpl!!.compareStop()
-    }
+        mActiveRequest = 0
+        mActiveAuthContext = null
+        unregisterCameraAvailabilityCallback()    }
 
     private fun stopCurrentWork() {
         if (mCameraAuthController != null) {
             try {
-                mSenseReceiver?.onError(BiometricFaceConstants.FACE_ERROR_USER_CANCELED, 0)
+                currentReceiver()?.onError(BiometricFaceConstants.FACE_ERROR_USER_CANCELED, 0)
             } catch (e: RemoteException) {
                 e.printStackTrace()
             }
@@ -396,7 +374,7 @@ class SenseService : Service() {
         }
         if (mCameraEnrollController != null) {
             try {
-                mSenseReceiver?.onError(BiometricFaceConstants.FACE_ERROR_USER_CANCELED, 0)
+                currentReceiver()?.onError(BiometricFaceConstants.FACE_ERROR_USER_CANCELED, 0)
             } catch (e2: RemoteException) {
                 e2.printStackTrace()
             }
@@ -406,25 +384,27 @@ class SenseService : Service() {
 
     private fun startIdleTimer() {
         mOnIdleTimer = true
-        mAlarmManager!![AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + DEFAULT_IDLE_TIMEOUT_MS] =
-            mIdleTimeoutIntent!!
+        mAlarmManager!!.set(
+            AlarmManager.ELAPSED_REALTIME,
+            SystemClock.elapsedRealtime() + DEFAULT_IDLE_TIMEOUT_MS,
+            mIdleTimeoutIntent
+        )
     }
 
     private fun cancelIdleTimer() {
         mOnIdleTimer = false
-        mAlarmManager!!.cancel(mIdleTimeoutIntent!!)
+        mAlarmManager!!.cancel(mIdleTimeoutIntent)
     }
 
     private fun startLockoutTimer() {
         val elapsedRealtime = SystemClock.elapsedRealtime() + FAIL_LOCKOUT_TIMEOUT_MS
         mOnLockoutTimer = true
-        mAlarmManager!![AlarmManager.ELAPSED_REALTIME, elapsedRealtime] =
-            mLockoutTimeoutIntent!!
+        mAlarmManager!!.set(AlarmManager.ELAPSED_REALTIME, elapsedRealtime, mLockoutTimeoutIntent)
     }
 
     private fun cancelLockoutTimer() {
         if (mOnLockoutTimer) {
-            mAlarmManager!!.cancel(mLockoutTimeoutIntent!!)
+            mAlarmManager!!.cancel(mLockoutTimeoutIntent)
             mOnLockoutTimer = false
         }
     }
@@ -463,7 +443,7 @@ class SenseService : Service() {
     }
 
     private fun updateTimersAndLockout() {
-        if (mPreferenceHelper!!.getIntValueByKey(Constants.SHARED_KEY_FACE_ID) > -1 && !mUserUnlocked) {
+        if ((mRegistry?.count() ?: 0) > 0 && !mUserUnlocked) {
             if (!mOnIdleTimer) {
                 cancelIdleTimer()
                 startIdleTimer()
@@ -485,6 +465,208 @@ class SenseService : Service() {
         cancelLockoutTimer()
     }
 
+    private fun sendLockoutError() {
+        var errorCode = 0
+        when (mLockoutType) {
+            LOCKOUT_TYPE_PERMANENT -> errorCode =
+                BiometricFaceConstants.FACE_ERROR_LOCKOUT_PERMANENT
+            LOCKOUT_TYPE_TIMED -> errorCode = BiometricFaceConstants.FACE_ERROR_LOCKOUT
+            LOCKOUT_TYPE_IDLE -> errorCode = BiometricFaceConstants.FACE_ERROR_VENDOR
+        }
+        try {
+            currentReceiver()?.onError(errorCode, 0)
+        } catch (e2: RemoteException) {
+            e2.printStackTrace()
+        }
+    }
+
+    private fun createAuthCallback(context: RequestContext) =
+        object : FaceAuthenticationController.ServiceCallback {
+            override fun handlePreviewData(data: ByteArray?, width: Int, height: Int): Int {
+                if (!isCurrentRequest(context, "handlePreviewData")) {
+                    return -1
+                }
+                val imageData = IntArray(20)
+                val result = mVendorImpl!!.compare(data, width, height, 0, true, true, imageData)
+                if (Util.IS_DEBUG_LOGGING) Log.d(
+                    TAG,
+                    "handlePreviewData result = $result" +
+                            " run: fake = ${imageData[0]}, low = ${imageData[1]}" +
+                            ", compare score:${imageData[2]} live score:${imageData[3].toDouble() / 100.0}"
+                )
+                synchronized(this@SenseService) {
+                    if (!isCurrentRequest(context, "handlePreviewData")) {
+                        return -1
+                    }
+                    if (result == 0) {
+                        mIsAuthenticated = true
+                        mCameraAuthController?.stop()
+                    }
+                }
+                return result
+            }
+
+            override fun setDetectArea(size: Camera.Size?) {
+                if (!isCurrentRequest(context)) {
+                    return
+                }
+                mVendorImpl!!.setDetectArea(0, 0, size!!.height, size.width)
+            }
+
+            override fun onTimeout(withFace: Boolean) {
+                if (!isCurrentRequest(context, "onTimeout")) {
+                    return
+                }
+                if (Util.IS_DEBUG_LOGGING) Log.d(TAG, "onTimeout, withFace=$withFace")
+                try {
+                    if (withFace) {
+                        increaseAndCheckLockout()
+                    }
+                    if (mLockoutType != LOCKOUT_TYPE_DISABLED) {
+                        sendLockoutError()
+                    } else {
+                        receiverFor(context)?.onAuthenticated(
+                            0,
+                            -1,
+                            mPreferenceHelper?.getByteArrayValueByKey(
+                                Constants.SHARED_KEY_ENROLL_TOKEN
+                            )
+                        )
+                    }
+                } catch (e: RemoteException) {
+                    e.printStackTrace()
+                }
+                stopAuthentication()
+            }
+
+            override fun onCameraError() {
+                if (!isCurrentRequest(context, "onCameraError")) {
+                    return
+                }
+                try {
+                    receiverFor(context)?.onError(BiometricFaceConstants.FACE_ERROR_CANCELED, 0)
+                } catch (e: RemoteException) {
+                    e.printStackTrace()
+                }
+                stopAuthentication()
+            }
+        }
+
+    private fun createEnrollCallback(context: RequestContext, token: ByteArray?) =
+        object : FaceEnrollController.CameraCallback {
+            private val mImage = ByteArray(IMAGE_SIZE)
+            private val mSavedFeature = ByteArray(FEATURE_SIZE)
+
+            override fun handleSaveFeatureResult(i: Int) {}
+
+            override fun onFaceDetected() {}
+
+            override fun handleSaveFeature(
+                data: ByteArray?,
+                width: Int,
+                height: Int,
+                angle: Int
+            ): Int {
+                if (!isCurrentRequest(context, "handleSaveFeature")) {
+                    return -1
+                }
+                val imageData = IntArray(1)
+                val result = mVendorImpl!!.saveFeature(
+                    data,
+                    width,
+                    height,
+                    angle,
+                    true,
+                    mSavedFeature,
+                    mImage,
+                    imageData
+                )
+                synchronized(this@SenseService) {
+                    if (!isCurrentRequest(context, "handleSaveFeature")) {
+                        return -1
+                    }
+                    try {
+                        if (result == 0) {
+                            onTemplateSaved(context, token, FaceIdCodec.toBiometricId(imageData[0]))
+                        } else if (result == Constants.MSG_UNLOCK_KEEP) {
+                            receiverFor(context)?.onEnrollResult(
+                                FaceIdCodec.toBiometricId(imageData[0]),
+                                context.userId,
+                                1
+                            )
+                        }
+                    } catch (e: RemoteException) {
+                        e.printStackTrace()
+                    }
+                }
+                return result
+            }
+
+            override fun setDetectArea(size: Camera.Size?) {
+                if (!isCurrentRequest(context)) {
+                    return
+                }
+                mVendorImpl!!.setDetectArea(0, 0, size!!.height, size.width)
+            }
+
+            override fun onTimeout() {
+                if (!isCurrentRequest(context, "onTimeout")) {
+                    return
+                }
+                try {
+                    stopEnroll()
+                    currentReceiver()?.onError(BiometricFaceConstants.FACE_ERROR_TIMEOUT, 0)
+                } catch (e: RemoteException) {
+                    e.printStackTrace()
+                }
+            }
+
+            override fun onCameraError() {
+                if (!isCurrentRequest(context, "onCameraError")) {
+                    return
+                }
+                try {
+                    stopEnroll()
+                    currentReceiver()?.onError(BiometricFaceConstants.FACE_ERROR_CANCELED, 0)
+                } catch (e: RemoteException) {
+                    e.printStackTrace()
+                }
+            }
+        }
+
+    /**
+     * Records a template the vendor engine has just saved. The identifier is marked as pending
+     * before the record is committed so a crash in between leaves a trace, and the template is
+     * dropped again when the record cannot be written: a face the framework does not know about
+     * must never unlock the device.
+     */
+    private fun onTemplateSaved(context: RequestContext, token: ByteArray?, biometricId: Int) {
+        val registry = mRegistry ?: return
+        val receiver = receiverFor(context)
+        if (!isCurrentRequest(context, "onTemplateSaved")) {
+            return
+        }
+        if (!registry.markPending(biometricId) || !registry.commitEnrollment(biometricId, token)) {
+            Log.e(TAG, "Could not record template $biometricId, dropping it")
+            mVendorImpl!!.deleteFeature(FaceIdCodec.toNativeIndex(biometricId))
+            registry.clearPending()
+            stopEnroll()
+            try {
+                receiver?.onError(BiometricFaceConstants.FACE_ERROR_UNABLE_TO_PROCESS, 0)
+            } catch (e: RemoteException) {
+                e.printStackTrace()
+            }
+            return
+        }
+        Log.i(TAG, "Recorded template $biometricId, ${registry.count()} enrolled")
+        stopEnroll()
+        try {
+            receiver?.onEnrollResult(biometricId, context.userId, 0)
+        } catch (e: RemoteException) {
+            e.printStackTrace()
+        }
+    }
+
     private inner class SenseServiceWrapper(private val userId: Int) : ISenseService.Stub() {
         private fun activateUser() {
             this@SenseService.activateUser(userId)
@@ -500,42 +682,65 @@ class SenseService : Service() {
         }
 
         override fun setCallback(faceServiceReceiver: ISenseServiceReceiver?) {
-            mSenseReceiver = faceServiceReceiver
+            activateUser()
+            if (faceServiceReceiver == null) {
+                mReceivers.remove(userId)
+            } else {
+                mReceivers.put(userId, faceServiceReceiver)
+            }
         }
 
         override fun enroll(cryptoToken: ByteArray?, timeout: Int, disabledFeatures: IntArray?) {
             activateUser()
             if (Util.IS_DEBUG_LOGGING) Log.d(TAG, "enroll")
-            if (Util.isFaceUnlockDisabledByDPM(mUserContext) || mChallenge == 0L || cryptoToken == null) {
-                val sb = StringBuilder()
-                sb.append("Could not enroll: ")
-                sb.append("hasChallenge = ")
-                sb.append(mChallenge != 0L)
-                sb.append(" hasCryptoToken = ")
-                sb.append(cryptoToken != null)
-                Log.e(TAG, sb.toString())
+            val registry = mRegistry!!
+            val refusal = when {
+                Util.isFaceUnlockDisabledByDPM(mUserContext) -> "face unlock is disabled by policy"
+                mChallenge == 0L -> "there is no enrollment challenge"
+                cryptoToken == null -> "there is no hardware auth token"
+                registry.count() >= maxTemplatesPerUser() ->
+                    "user $userId already has ${registry.count()} of ${maxTemplatesPerUser()} templates"
+                else -> null
+            }
+            if (refusal != null) {
+                Log.e(TAG, "Could not enroll: $refusal")
                 try {
-                    mSenseReceiver?.onError(BiometricFaceConstants.FACE_ERROR_TIMEOUT, 0)
+                    currentReceiver()?.onError(
+                        if (mChallenge == 0L || cryptoToken == null) {
+                            BiometricFaceConstants.FACE_ERROR_TIMEOUT
+                        } else {
+                            BiometricFaceConstants.FACE_ERROR_UNABLE_TO_PROCESS
+                        },
+                        0
+                    )
                 } catch (e: RemoteException) {
                     e.printStackTrace()
                 }
-            } else {
-                mEnrollToken = cryptoToken
-                val faceId: Int = mPreferenceHelper!!.getIntValueByKey(Constants.SHARED_KEY_FACE_ID)
-                if (faceId > 0) {
-                    mVendorImpl!!.deleteFeature(faceId - 1)
-                    mPreferenceHelper!!.removeSharePreferences(Constants.SHARED_KEY_FACE_ID)
-                    mPreferenceHelper!!.removeSharePreferences(Constants.SHARED_KEY_ENROLL_TOKEN)
+                return
+            }
+
+            val context = newRequest(userId)
+            resetLockoutCount()
+            mWorkHandler!!.post {
+                if (!isCurrentRequest(context, "enroll")) {
+                    return@post
                 }
-                resetLockoutCount()
-                mWorkHandler!!.post {
-                    mVendorImpl!!.saveFeatureStart()
-                    synchronized(this) {
-                        if (mCameraEnrollController == null) {
-                            mCameraEnrollController = FaceEnrollController.instance
-                        }
-                        mCameraEnrollController?.start(mCameraEnrollServiceCallback, 0)
+                mVendorImpl!!.saveFeatureStart()
+                val callback = createEnrollCallback(context, cryptoToken)
+                synchronized(this) {
+                    if (!isCurrentRequest(context, "enroll")) {
+                        return@synchronized
                     }
+                    val previous = mEnrollCallback
+                    if (mCameraEnrollController != null && previous != null) {
+                        // A previous enrollment did not finish. Drop its callback so the camera is
+                        // released instead of being shared with a request nobody listens to.
+                        Log.w(TAG, "Dropping the callback of an unfinished enrollment")
+                        mCameraEnrollController!!.stop(previous)
+                    }
+                    mCameraEnrollController = FaceEnrollController.instance
+                    mEnrollCallback = callback
+                    mCameraEnrollController?.start(callback, 0)
                 }
             }
         }
@@ -551,7 +756,7 @@ class SenseService : Service() {
                     stopEnroll()
                 }
                 try {
-                    mSenseReceiver?.onError(BiometricFaceConstants.FACE_ERROR_CANCELED, 0)
+                    currentReceiver()?.onError(BiometricFaceConstants.FACE_ERROR_CANCELED, 0)
                 } catch (e: RemoteException) {
                     e.printStackTrace()
                 }
@@ -560,40 +765,64 @@ class SenseService : Service() {
 
         override fun authenticate(operationId: Long) {
             activateUser()
-            mCameraManager!!.registerAvailabilityCallback(mCameraAvailabilityCallback, mWorkHandler)
             if (Util.IS_DEBUG_LOGGING) Log.d(TAG, "authenticate")
-            if (!Util.isFaceUnlockAvailable(mUserContext) ||
-                ContextCompat.checkSelfPermission(
-                    this@SenseService.applicationContext,
-                    Manifest.permission.CAMERA
-                ) != 0
-            ) {
-                try {
-                    mSenseReceiver?.onError(BiometricFaceConstants.FACE_ERROR_CANCELED, 0)
-                } catch (e: RemoteException) {
-                    e.printStackTrace()
+            val registry = mRegistry!!
+            when {
+                !Util.isFaceUnlockAvailable(mUserContext) ||
+                        ContextCompat.checkSelfPermission(
+                            this@SenseService.applicationContext,
+                            Manifest.permission.CAMERA
+                        ) != 0 -> {
+                    Log.e(TAG, "Could not authenticate: face unlock is unavailable")
+                    try {
+                        currentReceiver()?.onError(BiometricFaceConstants.FACE_ERROR_CANCELED, 0)
+                    } catch (e: RemoteException) {
+                        e.printStackTrace()
+                    }
                 }
-            } else if (Util.isFaceUnlockDisabledByDPM(mUserContext)) {
-                try {
-                    mSenseReceiver?.onError(BiometricFaceConstants.FACE_ERROR_CANCELED, 0)
-                } catch (e: RemoteException) {
-                    e.printStackTrace()
+                Util.isFaceUnlockDisabledByDPM(mUserContext) -> {
+                    Log.e(TAG, "Could not authenticate: face unlock is disabled by policy")
+                    try {
+                        currentReceiver()?.onError(BiometricFaceConstants.FACE_ERROR_CANCELED, 0)
+                    } catch (e: RemoteException) {
+                        e.printStackTrace()
+                    }
                 }
-            } else if (mLockoutType != LOCKOUT_TYPE_DISABLED) {
-                sendLockoutError()
-            } else {
-                mWorkHandler!!.post {
-                    mVendorImpl!!.compareStart()
-                    synchronized(this) {
-                        if (mCameraAuthController == null) {
+                mLockoutType != LOCKOUT_TYPE_DISABLED -> sendLockoutError()
+                registry.isEmpty() -> {
+                    Log.e(TAG, "Could not authenticate: no template is recorded")
+                    try {
+                        currentReceiver()?.onError(
+                            BiometricFaceConstants.FACE_ERROR_UNABLE_TO_PROCESS, 0
+                        )
+                    } catch (e: RemoteException) {
+                        e.printStackTrace()
+                    }
+                }
+                else -> {
+                    val context = newRequest(userId)
+                    mActiveAuthContext = context
+                    mCameraCallbackRegistered = true
+                    mCameraManager!!.registerAvailabilityCallback(
+                        mCameraAvailabilityCallback, mWorkHandler
+                    )
+                    mWorkHandler!!.post {
+                        if (!isCurrentRequest(context, "authenticate")) {
+                            return@post
+                        }
+                        mVendorImpl!!.compareStart()
+                        val callback = createAuthCallback(context)
+                        synchronized(this) {
+                            if (!isCurrentRequest(context, "authenticate")) {
+                                return@synchronized
+                            }
+                            mCameraAuthController?.stop()
                             mCameraAuthController = FaceAuthenticationController(
                                 this@SenseService,
-                                mCameraAuthControllerCallback
+                                callback
                             )
-                        } else {
-                            mCameraAuthController!!.stop()
+                            mCameraAuthController!!.start()
                         }
-                        mCameraAuthController!!.start()
                     }
                 }
             }
@@ -601,22 +830,62 @@ class SenseService : Service() {
 
         override fun remove(biometricId: Int) {
             activateUser()
-            if (Util.IS_DEBUG_LOGGING) Log.d(TAG, "remove")
+            if (Util.IS_DEBUG_LOGGING) Log.d(TAG, "remove $biometricId")
+            val context = newRequest(userId)
             mWorkHandler!!.post {
-                val faceId: Int = mPreferenceHelper!!.getIntValueByKey(Constants.SHARED_KEY_FACE_ID)
-                if (!(biometricId == 0 || faceId == biometricId)) {
-                    Log.e(TAG, "Removing biometricId: $biometricId")
+                if (!isCurrentRequest(context, "remove")) {
+                    return@post
                 }
-                mVendorImpl!!.deleteFeature(faceId - 1)
-                mPreferenceHelper!!.removeSharePreferences(Constants.SHARED_KEY_FACE_ID)
-                mPreferenceHelper!!.removeSharePreferences(Constants.SHARED_KEY_ENROLL_TOKEN)
-                Util.setFaceUnlockAvailable(mUserContext)
-                try {
-                    if (biometricId == 0) {
-                        mSenseReceiver?.onRemoved(intArrayOf(faceId), mUserId)
-                    } else {
-                        mSenseReceiver?.onRemoved(intArrayOf(biometricId), mUserId)
+                val registry = mRegistry!!
+                val enrolled = registry.ids()
+                val pending = registry.pendingId()
+                val targets = when {
+                    biometricId == 0 -> when {
+                        pending > 0 && !enrolled.contains(pending) -> enrolled + pending
+                        else -> enrolled
                     }
+                    enrolled.contains(biometricId) -> intArrayOf(biometricId)
+                    else -> IntArray(0)
+                }
+                if (targets.isEmpty()) {
+                    Log.w(TAG, "Removing unknown template $biometricId")
+                    try {
+                        // A single unknown id is echoed back so that the framework can reconcile
+                        // its cache; remove-all reports an empty removal so the request fails
+                        // immediately instead of timing out.
+                        receiverFor(context)?.onRemoved(
+                            if (biometricId > 0) intArrayOf(biometricId) else IntArray(0),
+                            context.userId
+                        )
+                    } catch (e: RemoteException) {
+                        e.printStackTrace()
+                    }
+                    mActiveRequest = 0
+                    return@post
+                }
+
+                for (target in targets) {
+                    mVendorImpl!!.deleteFeature(FaceIdCodec.toNativeIndex(target))
+                }
+                val remaining = enrolled.filter { !targets.contains(it) }.toIntArray()
+                val receiver = receiverFor(context)
+                if (!registry.commitRemoval(remaining)) {
+                    Log.e(TAG, "Could not record the removal of ${targets.joinToString()}")
+                    try {
+                        receiver?.onError(BiometricFaceConstants.FACE_ERROR_UNABLE_TO_REMOVE, 0)
+                    } catch (e: RemoteException) {
+                        e.printStackTrace()
+                    }
+                    mActiveRequest = 0
+                    return@post
+                }
+                Log.i(
+                    TAG,
+                    "Removed ${targets.joinToString()}, ${remaining.size} template(s) left"
+                )
+                mActiveRequest = 0
+                try {
+                    receiver?.onRemoved(targets, context.userId)
                 } catch (e: RemoteException) {
                     e.printStackTrace()
                 }
@@ -625,21 +894,32 @@ class SenseService : Service() {
 
         override fun enumerate(): Int {
             activateUser()
-            val faceId: Int = mPreferenceHelper!!.getIntValueByKey(Constants.SHARED_KEY_FACE_ID)
-            val faceIds = if (faceId > -1) intArrayOf(faceId) else IntArray(0)
+            val context = newRequest(userId)
+            val faceIds = mRegistry!!.ids()
             mWorkHandler!!.post {
+                if (!isCurrentRequest(context, "enumerate")) {
+                    return@post
+                }
+                var receiver = receiverFor(context)
+                var attempts = 0
+                while (receiver == null && attempts < RECEIVER_WAIT_ATTEMPTS) {
+                    try {
+                        Thread.sleep(RECEIVER_WAIT_MS)
+                    } catch (e: InterruptedException) {
+                        e.printStackTrace()
+                        return@post
+                    }
+                    receiver = receiverFor(context)
+                    attempts += 1
+                }
+                mActiveRequest = 0
+                if (receiver == null) {
+                    Log.e(TAG, "No receiver to enumerate ${faceIds.joinToString()}")
+                    return@post
+                }
+                if (Util.IS_DEBUG_LOGGING) Log.d(TAG, "enumerate ${faceIds.joinToString()}")
                 try {
-                    if (Util.IS_DEBUG_LOGGING) Log.d(TAG, "enumerate = $mSenseReceiver")
-                    if (mSenseReceiver == null) {
-                        try {
-                            Thread.sleep(50)
-                        } catch (e: InterruptedException) {
-                            e.printStackTrace()
-                        }
-                    }
-                    if (mSenseReceiver != null) {
-                        mSenseReceiver?.onEnumerate(faceIds, mUserId)
-                    }
+                    receiver.onEnumerate(faceIds, context.userId)
                 } catch (e: RemoteException) {
                     e.printStackTrace()
                 }
@@ -649,7 +929,7 @@ class SenseService : Service() {
 
         override fun getFeatureCount(): Int {
             activateUser()
-            return if (mPreferenceHelper!!.getIntValueByKey(Constants.SHARED_KEY_FACE_ID) > -1) 1 else 0
+            return mRegistry!!.count()
         }
 
         override fun generateChallenge(timeout: Int): Long {
@@ -677,6 +957,10 @@ class SenseService : Service() {
             return 0
         }
 
+        /**
+         * Not implemented: the framework only uses this identifier to invalidate cached hardware
+         * auth tokens, and the vendor engine does not expose one. See FACE-MULTI-PLAN.md.
+         */
         override fun getAuthenticatorId(): Int {
             activateUser()
             return -1
@@ -685,21 +969,6 @@ class SenseService : Service() {
         override fun resetLockout(cryptoToken: ByteArray?) {
             activateUser()
             resetLockoutCount()
-        }
-    }
-
-    private fun sendLockoutError() {
-        var errorCode = 0
-        when (mLockoutType) {
-            LOCKOUT_TYPE_PERMANENT -> errorCode =
-                BiometricFaceConstants.FACE_ERROR_LOCKOUT_PERMANENT
-            LOCKOUT_TYPE_TIMED -> errorCode = BiometricFaceConstants.FACE_ERROR_LOCKOUT
-            LOCKOUT_TYPE_IDLE -> errorCode = BiometricFaceConstants.FACE_ERROR_VENDOR
-        }
-        try {
-            mSenseReceiver?.onError(errorCode, 0)
-        } catch (e2: RemoteException) {
-            e2.printStackTrace()
         }
     }
 
@@ -729,5 +998,9 @@ class SenseService : Service() {
         private const val LOCKOUT_TYPE_TIMED = 1
         private const val LOCKOUT_TYPE_PERMANENT = 2
         private const val LOCKOUT_TYPE_IDLE = 3
+        private const val FEATURE_SIZE = 10000
+        private const val IMAGE_SIZE = 40000
+        private const val RECEIVER_WAIT_ATTEMPTS = 4
+        private const val RECEIVER_WAIT_MS = 50L
     }
 }

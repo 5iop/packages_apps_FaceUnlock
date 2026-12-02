@@ -84,10 +84,6 @@ open class EnrollActivity : FaceBaseActivity() {
 
         override fun onTimeout() {
             if (!isFinishing && !isDestroyed) {
-                if (Util.isFaceUnlockAvailable(this@EnrollActivity)) {
-                    startFinishActivity()
-                    return
-                }
                 if (!mIsActivityPaused) {
                     val intent = Intent()
                     intent.setClass(this@EnrollActivity, TryAgainActivity::class.java)

@@ -9,24 +9,24 @@ object Util {
     private const val TAG = "Sense:Utils"
 
     const val IS_DEBUG_LOGGING = true
-    private const val PROPERTY_FACEUNLOCK_AVAILABLE = "property_faceunlock_available"
 
     fun isFaceUnlockAvailable(context: Context?): Boolean {
         val preferenceHelper = PreferenceHelper(context!!)
-        return preferenceHelper.getIntValueByKey(PROPERTY_FACEUNLOCK_AVAILABLE) == 1
+        return preferenceHelper.getIntValueByKey(Constants.SHARED_KEY_FACE_UNLOCK_AVAILABLE) == 1
     }
 
     fun setFaceUnlockAvailable(context: Context?) {
         val sharedPrefUtil = PreferenceHelper(context!!)
         sharedPrefUtil.saveIntValue(
-            PROPERTY_FACEUNLOCK_AVAILABLE,
+            Constants.SHARED_KEY_FACE_UNLOCK_AVAILABLE,
             if (isFaceUnlockEnrolled(context)) 1 else 0
         )
     }
 
+    /** Whether at least one template with its enrollment token is recorded for this user. */
     fun isFaceUnlockEnrolled(context: Context?): Boolean {
-        val preferenceHelper = PreferenceHelper(context!!)
-        return preferenceHelper.getIntValueByKey(Constants.SHARED_KEY_FACE_ID) > 0 && preferenceHelper.getByteArrayValueByKey(
+        val registry = FaceTemplateRegistry(context!!)
+        return registry.count() > 0 && PreferenceHelper(context).getByteArrayValueByKey(
             Constants.SHARED_KEY_ENROLL_TOKEN
         ) != null
     }

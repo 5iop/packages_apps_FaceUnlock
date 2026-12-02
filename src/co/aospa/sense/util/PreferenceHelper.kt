@@ -2,6 +2,7 @@ package co.aospa.sense.util
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.SharedPreferences
 import android.preference.PreferenceManager
 import android.text.TextUtils
 
@@ -28,6 +29,18 @@ class PreferenceHelper(context: Context) {
         val edit = PreferenceManager.getDefaultSharedPreferences(mContext).edit()
         edit.remove(value)
         edit.commit()
+    }
+
+    /**
+     * Writes every value in [block] in one [SharedPreferences.Editor.commit], so a record that has
+     * to stay consistent (template identifiers and their token) can never be observed half
+     * written. Returns whether the values reached the disk.
+     */
+    @SuppressLint("ApplySharedPref")
+    fun commit(block: SharedPreferences.Editor.() -> Unit): Boolean {
+        val edit = PreferenceManager.getDefaultSharedPreferences(mContext).edit()
+        edit.block()
+        return edit.commit()
     }
 
     fun getIntValueByKey(key: String?, value: Int): Int {

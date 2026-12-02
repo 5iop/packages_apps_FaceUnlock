@@ -36,6 +36,7 @@ abstract class FaceBaseActivity : AppCompatActivity() {
         super.onSaveInstanceState(bundle)
         bundle.putBoolean(Constants.EXTRA_KEY_LAUNCHED_CONFIRM, mLaunchedConfirmLock)
         bundle.putByteArray(Constants.EXTRA_KEY_CHALLENGE_TOKEN, mToken)
+        bundle.putInt(Intent.EXTRA_USER_ID, mUserId)
     }
 
     protected fun parseIntent(intent: Intent) {
