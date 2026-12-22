@@ -1,6 +1,7 @@
 package co.aospa.sense.util
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
 
 /**
@@ -20,9 +21,40 @@ class FaceTemplateRegistry(context: Context) {
 
     private val mPreferenceHelper = PreferenceHelper(context)
 
-    /** Enrolled templates, ascending. Reads only what is on disk, see [load] for the migration. */
-    fun ids(): IntArray =
+    private var writeFailed = false
+
+    private fun persist(block: SharedPreferences.Editor.() -> Unit): Boolean {
+        val success = mPreferenceHelper.commit(block)
+        if (!success) writeFailed = true
+        return success
+    }
+
+    /** Unknown versions and damaged records must not be treated as an empty usable engine. */
+    private fun hasValidRecord(): Boolean = !writeFailed &&
+        mPreferenceHelper.getIntValueByKey(Constants.SHARED_KEY_FACE_REGISTRY_VERSION, 0) ==
+            Constants.FACE_REGISTRY_VERSION &&
+        FaceIdCodec.decodeChecked(
+            mPreferenceHelper.getStringValueByKey(Constants.SHARED_KEY_FACE_IDS)
+        ) != null
+
+    /** A native write whose completion is unknown must never be treated as a usable registry. */
+    fun isConsistent(): Boolean = hasValidRecord() &&
+        mPreferenceHelper.getIntValueByKey(Constants.SHARED_KEY_NATIVE_WRITE_IN_PROGRESS, 0) == 0
+
+    /** Persist BEFORE entering a native operation which may save a template. */
+    fun beginNativeWrite(): Boolean = isConsistent() && persist {
+        putInt(Constants.SHARED_KEY_NATIVE_WRITE_IN_PROGRESS, 1)
+    }
+
+    /** Only a documented non-saving native result may clear this fence without enrollment. */
+    fun finishNativeWriteWithoutSave(): Boolean = hasValidRecord() && persist {
+        remove(Constants.SHARED_KEY_NATIVE_WRITE_IN_PROGRESS)
+    }
+
+    /** Empty on corruption for UI/count readers; service must also check [isConsistent]. */
+    fun ids(): IntArray = if (hasValidRecord()) {
         FaceIdCodec.decode(mPreferenceHelper.getStringValueByKey(Constants.SHARED_KEY_FACE_IDS))
+    } else IntArray(0)
 
     fun count(): Int = ids().size
 
@@ -41,28 +73,27 @@ class FaceTemplateRegistry(context: Context) {
      * enrolled templates so callers do not have to read them again.
      */
     fun load(): IntArray {
-        val stored = ids()
         val version = mPreferenceHelper.getIntValueByKey(
             Constants.SHARED_KEY_FACE_REGISTRY_VERSION, 0
         )
-        if (version >= Constants.FACE_REGISTRY_VERSION) {
-            return stored
-        }
+        if (version != 0) return ids()
 
-        val legacyId = mPreferenceHelper.getIntValueByKey(Constants.SHARED_KEY_FACE_ID)
-        val migrated = when {
-            stored.isNotEmpty() -> stored
-            legacyId > 0 -> intArrayOf(legacyId)
-            else -> IntArray(0)
+        // An unversioned collection is ambiguous, not a legacy single-template record.
+        if (mPreferenceHelper.getStringValueByKey(Constants.SHARED_KEY_FACE_IDS) != null) {
+            writeFailed = true
+            return IntArray(0)
         }
-        mPreferenceHelper.commit {
+        val legacyId = mPreferenceHelper.getIntValueByKey(Constants.SHARED_KEY_FACE_ID)
+        val migrated = if (legacyId > 0) intArrayOf(legacyId) else IntArray(0)
+        val committed = persist {
             putInt(Constants.SHARED_KEY_FACE_REGISTRY_VERSION, Constants.FACE_REGISTRY_VERSION)
             putString(Constants.SHARED_KEY_FACE_IDS, FaceIdCodec.encode(migrated))
         }
-        if (migrated.isNotEmpty()) {
-            Log.i(TAG, "Migrated the single template record to ${FaceIdCodec.encode(migrated)}")
+        if (!committed) {
+            writeFailed = true
+            return IntArray(0)
         }
-        return migrated
+        return ids()
     }
 
     /**
@@ -71,12 +102,12 @@ class FaceTemplateRegistry(context: Context) {
      * can be dropped on the next start instead of authenticating while it is unknown.
      */
     fun markPending(biometricId: Int): Boolean =
-        mPreferenceHelper.commit {
+        persist {
             putInt(Constants.SHARED_KEY_PENDING_FACE_ID, biometricId)
         }
 
     fun clearPending(): Boolean =
-        mPreferenceHelper.commit { remove(Constants.SHARED_KEY_PENDING_FACE_ID) }
+        persist { remove(Constants.SHARED_KEY_PENDING_FACE_ID) }
 
     /**
      * Appends [biometricId] together with the enrollment [token] in one commit, so the record can
@@ -84,10 +115,13 @@ class FaceTemplateRegistry(context: Context) {
      * identifier and the availability mirror are written in the same commit.
      */
     fun commitEnrollment(biometricId: Int, token: ByteArray?): Boolean {
-        val enrolled = ids()
+        if (!hasValidRecord() || biometricId <= 0) return false
+        val enrolled = FaceIdCodec.decode(
+            mPreferenceHelper.getStringValueByKey(Constants.SHARED_KEY_FACE_IDS)
+        )
         if (!enrolled.contains(biometricId)) {
             val updated = FaceIdCodec.encode(enrolled + biometricId)
-            return mPreferenceHelper.commit {
+            return persist {
                 putString(Constants.SHARED_KEY_FACE_IDS, updated)
                 putInt(Constants.SHARED_KEY_FACE_REGISTRY_VERSION, Constants.FACE_REGISTRY_VERSION)
                 if (token != null) {
@@ -96,6 +130,7 @@ class FaceTemplateRegistry(context: Context) {
                 putInt(Constants.SHARED_KEY_FACE_ID, FaceIdCodec.decode(updated).first())
                 putInt(Constants.SHARED_KEY_FACE_UNLOCK_AVAILABLE, 1)
                 remove(Constants.SHARED_KEY_PENDING_FACE_ID)
+                remove(Constants.SHARED_KEY_NATIVE_WRITE_IN_PROGRESS)
             }
         }
 
@@ -107,10 +142,15 @@ class FaceTemplateRegistry(context: Context) {
      * Replaces the record with [remainingIds] after the vendor templates have been deleted. The
      * token and the availability mirror are cleared once the last template is gone.
      */
+    /** Fence deletion too: native mutation and preferences are not one disk transaction. */
+    fun beginRemoval(): Boolean = persist {
+        putInt(Constants.SHARED_KEY_NATIVE_WRITE_IN_PROGRESS, 1)
+    }
+
     fun commitRemoval(remainingIds: IntArray): Boolean {
         val hasToken = mPreferenceHelper.getByteArrayValueByKey(Constants.SHARED_KEY_ENROLL_TOKEN) != null
         val enrolled = remainingIds.isNotEmpty() && hasToken
-        return mPreferenceHelper.commit {
+        return persist {
             putString(Constants.SHARED_KEY_FACE_IDS, FaceIdCodec.encode(remainingIds))
             putInt(Constants.SHARED_KEY_FACE_REGISTRY_VERSION, Constants.FACE_REGISTRY_VERSION)
             if (remainingIds.isNotEmpty()) {
@@ -121,6 +161,7 @@ class FaceTemplateRegistry(context: Context) {
             }
             putInt(Constants.SHARED_KEY_FACE_UNLOCK_AVAILABLE, if (enrolled) 1 else 0)
             remove(Constants.SHARED_KEY_PENDING_FACE_ID)
+            remove(Constants.SHARED_KEY_NATIVE_WRITE_IN_PROGRESS)
         }
     }
 

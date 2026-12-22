@@ -56,7 +56,7 @@ open class FaceEnrollController private constructor(private val mContext: Contex
         }
     private var mCameraState = CameraState.CAMERA_IDLE
     private var mFaceUnlockHandler: Handler? = null
-    private var mFrame: ByteBuffer? = null
+    @Volatile private var mFrame: ByteBuffer? = null
     private var mHandling = false
     private val mByteBufferListener =
         object : CameraEventListener {
@@ -71,9 +71,9 @@ open class FaceEnrollController private constructor(private val mContext: Contex
             }
         }
     private var mHolder: SurfaceHolder? = null
-    private var mPreviewSize: Camera.Size? = null
+    @Volatile private var mPreviewSize: Camera.Size? = null
     private var mPreviewStarted = false
-    private var mStop = false
+    @Volatile private var mStop = false
     private var mSurfaceCreated = false
     fun setSurfaceHolder(surfaceHolder: SurfaceHolder?) {
         if (surfaceHolder == null) {
@@ -113,6 +113,10 @@ open class FaceEnrollController private constructor(private val mContext: Contex
     }
 
     fun start(cameraCallback: CameraCallback, i: Int) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mHandler.post { start(cameraCallback, i) }
+            return
+        }
         Log.i(TAG, "new start : $cameraCallback")
         synchronized(mCameraCallbacks) {
             if (mCameraCallbacks.contains(cameraCallback)) {
@@ -141,6 +145,10 @@ open class FaceEnrollController private constructor(private val mContext: Contex
     }
 
     fun stop(cameraCallback: CameraCallback) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mHandler.post { stop(cameraCallback) }
+            return
+        }
         Log.i(TAG, "stop : $cameraCallback")
         synchronized(mCameraCallbacks) {
             if (!mCameraCallbacks.contains(cameraCallback)) {
@@ -334,25 +342,30 @@ open class FaceEnrollController private constructor(private val mContext: Contex
                 }
                 val i = message.what
                 if (i == MSG_HANDLE_FACE_DATA) {
-                    synchronized(mCameraCallbacks) {
+                    // stop() on the service queue removes callbacks. Never hold this monitor
+                    // while waiting for that queue to process a frame.
+                    val callbacks = synchronized(mCameraCallbacks) { mCameraCallbacks.toList() }
+                    run {
                         val byteBuffer = message.obj as ByteBuffer
+                        val size = mPreviewSize ?: return
                         var result = -1
-                        for (mCameraCallback in mCameraCallbacks) {
+                        for (mCameraCallback in callbacks) {
                             val featureResult = mCameraCallback.handleSaveFeature(
                                 byteBuffer.array(),
-                                mPreviewSize!!.width,
-                                mPreviewSize!!.height,
+                                size.width,
+                                size.height,
                                 0
                             )
                             if (featureResult != -1) {
                                 result = featureResult
                             }
                         }
-                        for (mCameraCallback in mCameraCallbacks) {
+                        for (mCameraCallback in callbacks) {
                             mCameraCallback.handleSaveFeatureResult(result)
                         }
-                        if (mFrame != null) {
-                            CameraService.addCallbackBuffer(mFrame!!.array(), null)
+                        val frame = mFrame
+                        if (!mStop && frame != null) {
+                            CameraService.addCallbackBuffer(frame.array(), null)
                             mHandling = false
                         }
                     }

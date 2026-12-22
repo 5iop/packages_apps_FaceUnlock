@@ -20,7 +20,7 @@ import java.nio.ByteBuffer
 
 open class FaceAuthenticationController(
     mContext: Context,
-    private var mCallback: ServiceCallback?
+    @Volatile private var mCallback: ServiceCallback?
 ) {
     private val mHandler: Handler? = Handler(Looper.getMainLooper(), HandlerCallback())
     private val mCameraListener: CameraListener = object :
@@ -67,11 +67,15 @@ open class FaceAuthenticationController(
                 }
             }
         }
-    private var mFrame: ByteBuffer? = null
-    private var mPreviewSize: Camera.Size? = null
-    private var mStop = false
+    @Volatile private var mFrame: ByteBuffer? = null
+    @Volatile private var mPreviewSize: Camera.Size? = null
+    @Volatile private var mStop = false
     private var mTexture: SurfaceTexture? = null
     fun start() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mHandler!!.post { start() }
+            return
+        }
         Log.i(TAG, "start enter")
         mHandler!!.sendEmptyMessageDelayed(MSG_CAMERA_OPEN, 0)
     }
@@ -95,6 +99,10 @@ open class FaceAuthenticationController(
     }
 
     fun stop() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mHandler!!.post { stop() }
+            return
+        }
         Log.i(TAG, "stop enter")
         if (mFaceUnlockHandler != null) {
             mFaceUnlockHandler!!.removeMessages(MSG_FACE_UNLOCK_COMPARE)
@@ -251,14 +259,10 @@ open class FaceAuthenticationController(
             }
             if (message.what == MSG_FACE_UNLOCK_COMPARE) {
                 val byteBuffer = message.obj as ByteBuffer
-                var result = 0
-                if (mCallback != null) {
-                    result = mCallback!!.handlePreviewData(
-                        byteBuffer.array(),
-                        mPreviewSize!!.width,
-                        mPreviewSize!!.height
-                    )
-                }
+                val callback = mCallback ?: return
+                val size = mPreviewSize ?: return
+                val result = callback.handlePreviewData(byteBuffer.array(), size.width, size.height)
+                if (mStop) return
                 if (result == 0) {
                     mCompareSuccess = true
                     return
@@ -266,12 +270,13 @@ open class FaceAuthenticationController(
                 if (result != MSG_UNLOCK_FACE_NOT_FOUND) {
                     mHandler!!.removeMessages(MSG_TIME_OUT_NO_FACE)
                 }
-                if (mFrame != null) {
-                    CameraService.addCallbackBuffer(mFrame!!.array(), null)
+                val frame = mFrame
+                if (!mStop && frame != null) {
+                    CameraService.addCallbackBuffer(frame.array(), null)
                     mComparing = false
                 }
-            } else if (message.what == MSG_FACE_UNLOCK_DETECT_AREA && mCallback != null) {
-                mCallback!!.setDetectArea(mPreviewSize)
+            } else if (message.what == MSG_FACE_UNLOCK_DETECT_AREA) {
+                mCallback?.setDetectArea(mPreviewSize)
             }
         }
     }

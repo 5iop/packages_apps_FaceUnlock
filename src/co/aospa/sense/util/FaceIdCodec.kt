@@ -6,8 +6,8 @@ package co.aospa.sense.util
  * The framework talks about templates with biometric identifiers, the vendor engine with feature
  * indexes. A biometric identifier is always the feature index plus [BIOMETRIC_ID_OFFSET], which is
  * what a single-template build already stored. The encoding is a comma separated list of
- * identifiers in ascending order; nothing else is accepted back, so a corrupted or hand-edited
- * value degrades to the identifiers it still contains instead of failing the whole record.
+ * identifiers in ascending order. Malformed, duplicate, non-positive or non-canonical identifiers
+ * reject the whole record; accepting a subset would conceal a disagreement with the native engine.
  */
 object FaceIdCodec {
 
@@ -17,25 +17,37 @@ object FaceIdCodec {
      */
     const val BIOMETRIC_ID_OFFSET = 1
 
-    fun toNativeIndex(biometricId: Int): Int = biometricId - BIOMETRIC_ID_OFFSET
-
-    fun toBiometricId(nativeIndex: Int): Int = nativeIndex + BIOMETRIC_ID_OFFSET
-
-    /** Encodes [ids] ascending, without duplicates and without non-positive entries. */
-    fun encode(ids: IntArray): String {
-        val normalized = ids.filter { it > 0 }.distinct().sorted()
-        return normalized.joinToString(SEPARATOR)
+    fun toNativeIndex(biometricId: Int): Int {
+        require(biometricId > 0) { "Invalid biometric identifier" }
+        return biometricId - BIOMETRIC_ID_OFFSET
     }
 
-    fun decode(value: String?): IntArray {
-        if (value.isNullOrEmpty()) {
-            return IntArray(0)
+    fun toBiometricId(nativeIndex: Int): Int {
+        require(nativeIndex >= 0 && nativeIndex < Int.MAX_VALUE) { "Invalid native index" }
+        return nativeIndex + BIOMETRIC_ID_OFFSET
+    }
+
+    /** Encodes valid unique identifiers ascending; never silently drops invalid entries. */
+    fun encode(ids: IntArray): String {
+        require(ids.all { it > 0 } && ids.distinct().size == ids.size) {
+            "Invalid template identifiers"
         }
-        val ids = value.split(SEPARATOR)
-            .mapNotNull { it.trim().toIntOrNull() }
-            .filter { it > 0 }
-            .distinct()
-            .sorted()
+        return ids.sorted().joinToString(SEPARATOR)
+    }
+
+    fun decode(value: String?): IntArray = decodeChecked(value)
+        ?: throw IllegalArgumentException("Invalid template registry encoding")
+
+    /** Null means corrupt or missing; an explicitly stored empty string means an empty registry. */
+    fun decodeChecked(value: String?): IntArray? {
+        if (value == null) return null
+        if (value.isEmpty()) return IntArray(0)
+        val ids = ArrayList<Int>()
+        for (part in value.split(SEPARATOR)) {
+            val id = part.toIntOrNull() ?: return null
+            if (id <= 0 || part != id.toString() || (ids.lastOrNull() ?: 0) >= id) return null
+            ids.add(id)
+        }
         return ids.toIntArray()
     }
 

@@ -26,6 +26,7 @@ object Constants {
      * interrupted enrollment can be reconciled instead of leaving an unregistered template behind.
      */
     const val SHARED_KEY_PENDING_FACE_ID = "pending_face_id"
+    const val SHARED_KEY_NATIVE_WRITE_IN_PROGRESS = "native_write_in_progress"
 
     /**
      * The only template identifier a single-template build knew about. Still the value reported to
@@ -42,7 +43,7 @@ object Constants {
     const val FACE_REGISTRY_VERSION = 1
 
     /** Used when the framework configuration does not contain a usable template limit. */
-    const val DEFAULT_MAX_TEMPLATES_PER_USER = 1
+    const val DEFAULT_MAX_TEMPLATES_PER_USER = 20
 
     const val MSG_UNLOCK_DARKLIGHT = 30
     const val MSG_UNLOCK_FACE_BLUR = 28
