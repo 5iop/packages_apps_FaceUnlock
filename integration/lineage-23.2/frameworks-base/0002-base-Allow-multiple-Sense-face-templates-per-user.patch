@@ -1,0 +1,66 @@
+From 0155773f12ee586f4d98dbff5e2e68a5335e3408 Mon Sep 17 00:00:00 2001
+From: PassMachine <dev@passmachine.local>
+Date: Wed, 2 Dec 2026 08:24:08 +0800
+Subject: [PATCH 2/2] base: Allow multiple Sense face templates per user
+
+The Sense face provider keeps a list of templates per user, but the
+limit advertised to callers was hardcoded to one template and the
+framework wide limit was one as well, which made FaceManager#enroll
+reject every additional enrollment.
+
+Advertise config_faceMaxTemplatesPerUser from the Sense provider, raise
+the limit to three templates, and pass the served user id when binding
+the service so it never falls back to another user.
+
+Change-Id: Ifc7a9500c53d5a6903858197734d58720b69e17e
+
+diff --git a/core/res/res/values/config.xml b/core/res/res/values/config.xml
+index fbe4c3280e492becaced309b4f94169c54f193a8..dc263ced561cd829d11e52f1773d2050115b0c29 100644
+--- a/core/res/res/values/config.xml
++++ b/core/res/res/values/config.xml
+@@ -4279,7 +4279,10 @@
+     <integer name="config_burnInProtectionMaxVerticalOffset">0</integer>
+ 
+     <!-- Limit for the number of face templates per user -->
+-    <integer name="config_faceMaxTemplatesPerUser">1</integer>
++    <!-- PassMachine: the Sense face provider stores multiple templates per user. This value is
++         also enforced by FaceManager#enroll and FaceEnrollClient, so it must match the number of
++         templates the face service can actually keep (see FACE-MULTI-PLAN.md). -->
++    <integer name="config_faceMaxTemplatesPerUser">3</integer>
+ 
+     <!-- For performance and storage reasons, limit the number of fingerprints per user -->
+     <integer name="config_fingerprintMaxTemplatesPerUser">5</integer>
+diff --git a/services/core/java/com/android/server/biometrics/sensors/face/FaceService.java b/services/core/java/com/android/server/biometrics/sensors/face/FaceService.java
+index 37573bf43af54d76176243ca5efc4414766c7fc7..76ceb0ea87764fdff9df80f8b0327b96ec12df2c 100644
+--- a/services/core/java/com/android/server/biometrics/sensors/face/FaceService.java
++++ b/services/core/java/com/android/server/biometrics/sensors/face/FaceService.java
+@@ -665,10 +665,14 @@ public class FaceService extends SystemService {
+ 
+         private List<ServiceProvider> getSenseProviders() {
+             final List<ServiceProvider> providers = new ArrayList<>();
++            // The Sense provider keeps a list of templates per user, so the limit advertised to
++            // callers must be the configured one instead of a hardcoded single template.
++            final int maxEnrollmentsPerUser = getContext().getResources().getInteger(
++                    com.android.internal.R.integer.config_faceMaxTemplatesPerUser);
+             FaceSensorPropertiesInternal props = new FaceSensorPropertiesInternal(
+                     SenseProvider.DEVICE_ID,
+                     SensorProperties.STRENGTH_WEAK,
+-                    1, /** maxEnrollmentsPerUser **/
++                    maxEnrollmentsPerUser, /** maxEnrollmentsPerUser **/
+                     new ArrayList(),
+                     FaceSensorProperties.TYPE_RGB,
+                     false, /** supportsFaceDetection **/
+diff --git a/services/core/java/com/android/server/biometrics/sensors/face/sense/SenseProvider.java b/services/core/java/com/android/server/biometrics/sensors/face/sense/SenseProvider.java
+index 05a331d3973a877f97fe8534369cd9e2938583d0..3371cb01849be38a0300c25d14534c2a50a076c5 100644
+--- a/services/core/java/com/android/server/biometrics/sensors/face/sense/SenseProvider.java
++++ b/services/core/java/com/android/server/biometrics/sensors/face/sense/SenseProvider.java
+@@ -1076,6 +1076,9 @@ public class SenseProvider implements ServiceProvider {
+                 try {
+                     Intent intent = new Intent(BIND_SENSE_ACTION);
+                     intent.setClassName(PACKAGE_NAME, SERVICE_NAME);
++                    // Tell the service which user it is serving, so that it never falls back to
++                    // another user's templates.
++                    intent.putExtra(Intent.EXTRA_USER_ID, userId);
+                     boolean result = mContext.bindServiceAsUser(intent, new SenseServiceConnection(userId), 1, UserHandle.of(userId));
+                     if (result) {
+                         mIsBinding = true;

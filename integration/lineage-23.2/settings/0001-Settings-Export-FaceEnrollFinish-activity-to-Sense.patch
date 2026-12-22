@@ -1,0 +1,23 @@
+From 558a8cd47ab137f4c2b711fb67870dc9c74a12d0 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=EA=B9=80=EB=B3=91=EA=B3=A4?= <bg.kim@legaltech.co.kr>
+Date: Mon, 1 Jun 2026 16:19:25 +0900
+Subject: [PATCH 1/2] Settings: Export FaceEnrollFinish activity to Sense
+
+Allow co.aospa.sense to launch FaceEnrollFinish after enrollment.
+
+Co-Authored-By: Claude Opus 4.8 (1M context) <noreply@anthropic.com>
+Change-Id: I34307068bdfe0e1d8c9f976851bc78135d1d932e
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index f4691b4c43ea0cfb552945a7610c3adac4a6159a..f51170350769ce716a2b1132cad2f6dd367b7f80 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -3115,7 +3115,7 @@
+             android:screenOrientation="portrait"/>
+ 
+         <activity android:name=".biometrics.face.FaceEnrollFinish"
+-            android:exported="false"
++            android:exported="true"
+             android:theme="@style/GlifV4Theme.DayNight"
+             android:screenOrientation="portrait"/>
+ 

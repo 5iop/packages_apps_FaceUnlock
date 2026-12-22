@@ -1,0 +1,221 @@
+From abdcbdc28657d6694852c3ecfe6a2570849a522a Mon Sep 17 00:00:00 2001
+From: PassMachine <dev@passmachine.local>
+Date: Wed, 2 Dec 2026 08:24:12 +0800
+Subject: [PATCH 2/2] Settings: Support multiple face templates in Face Unlock
+ settings
+
+A user may now enroll several faces, so keep the enroll entry visible
+until the limit is reached instead of hiding it after the first
+enrollment, show how many faces are enrolled, and make the remove entry
+delete every template of the user through FaceManager#removeAll.
+
+Change-Id: I71045997c3cb48a6a970a1ba0e6f230ebd1a93d6
+
+diff --git a/res/layout/face_remove_button.xml b/res/layout/face_remove_button.xml
+index f281961b8ee5fb2d579593f402f163b092969aa2..8a1f23839d8eb6aace41d068b1f89aa0856ff399 100644
+--- a/res/layout/face_remove_button.xml
++++ b/res/layout/face_remove_button.xml
+@@ -29,6 +29,6 @@
+         android:layout_height="wrap_content"
+         android:layout_marginStart="0dp"
+         android:layout_gravity="start"
+-        android:text="@string/security_settings_face_settings_remove_face_model"/>
++        android:text="@string/security_settings_face_settings_remove_all_faces"/>
+ 
+ </LinearLayout>
+\ No newline at end of file
+diff --git a/res/values-zh-rCN/strings.xml b/res/values-zh-rCN/strings.xml
+index 417fc4a76782b3b5affa72b007a6e8aa26f74272..251bfde4ec2fbfbbc8068a4b003a07df229b0bc8 100644
+--- a/res/values-zh-rCN/strings.xml
++++ b/res/values-zh-rCN/strings.xml
+@@ -435,6 +435,13 @@
+     <string name="security_settings_face_settings_require_confirmation" msgid="6603039421004198334">"一律需要确认"</string>
+     <string name="security_settings_face_settings_require_confirmation_details" msgid="3498729789625461914">"在应用中使用人脸解锁时，一律需要确认"</string>
+     <string name="security_settings_face_settings_remove_face_model" msgid="812920481303980846">"删除脸部模型"</string>
++    <string name="security_settings_face_settings_remove_all_faces">"删除全部人脸"</string>
++    <string name="security_settings_face_settings_enrolled_count">"已录入 %1$d/%2$d 张人脸"</string>
++    <string name="security_settings_face_settings_remove_all_dialog_title">"要删除全部人脸吗？"</string>
++    <string name="security_settings_face_settings_remove_all_dialog_details">"系统会安全地永久删除已录入的全部人脸。\n\n删除后，如需解锁手机或在应用内进行身份验证，您将需要使用 PIN 码、解锁图案或密码。"</string>
++    <string name="security_settings_face_settings_remove_all_dialog_details_convenience">"系统会安全地永久删除已录入的全部人脸。\n\n删除后，如需解锁手机，您将需要使用 PIN 码、解锁图案或密码。"</string>
++    <string name="security_settings_face_settings_remove_all_dialog_details_fingerprint">"系统会安全地永久删除已录入的全部人脸。\n\n删除后，如需解锁手机或在应用内验证身份，您将需要使用指纹、PIN 码、解锁图案或密码。"</string>
++    <string name="security_settings_face_settings_remove_all_dialog_details_fingerprint_conv">"系统会安全地永久删除已录入的全部人脸。\n\n删除后，您将需要使用指纹、PIN 码、解锁图案或密码解锁手机。"</string>
+     <string name="security_settings_face_settings_enroll" msgid="3726313826693825029">"设置人脸解锁"</string>
+     <string name="security_settings_face_settings_remove_dialog_title" msgid="2899669764446232715">"要删除脸部模型吗？"</string>
+     <string name="security_settings_face_settings_remove_dialog_details" msgid="916131485988121592">"系统会安全地永久删除您的脸部模型。\n\n脸部模型删除后，如需解锁手机或在应用内进行身份验证，您将需要使用 PIN 码、解锁图案或密码。"</string>
+diff --git a/res/values/integers.xml b/res/values/integers.xml
+index 9610b323be9bae841bffd1a6523856ff9ab9778c..adbd80a1d2ccc4e1b374ad8c2d9849cb51741c61 100644
+--- a/res/values/integers.xml
++++ b/res/values/integers.xml
+@@ -25,8 +25,9 @@
+     <integer name="power_monitor_receiver">106</integer>
+     <integer name="primary_subscription_list_changed">107</integer>
+ 
+-    <!-- Controls the maximum number of faces enrollable during SUW -->
+-    <integer name="suw_max_faces_enrollable">1</integer>
++    <!-- Controls the maximum number of faces enrollable. This must match the framework value of
++         config_faceMaxTemplatesPerUser, which is the limit enforced by the face service. -->
++    <integer name="suw_max_faces_enrollable">3</integer>
+     <!-- Controls the maximum number of fingerprints enrollable during SUW -->
+     <integer name="suw_max_fingerprints_enrollable">1</integer>
+ 
+diff --git a/res/values/strings.xml b/res/values/strings.xml
+index ccc591fa44d5e3f89a9e57dc8641a0a2c4a45038..1c5116adcb4ef19bd181b2dcf9ea21def7d3de51 100644
+--- a/res/values/strings.xml
++++ b/res/values/strings.xml
+@@ -997,6 +997,20 @@
+     <string name="security_settings_face_settings_require_confirmation_details">When using Face Unlock in apps, always require confirmation step</string>
+     <!-- Button text in face settings which removes the user's face model from the device [CHAR LIMIT=40] -->
+     <string name="security_settings_face_settings_remove_face_model">Delete face model</string>
++    <!-- Button text in face settings which removes all of the user's face models from the device [CHAR LIMIT=40] -->
++    <string name="security_settings_face_settings_remove_all_faces">Delete all faces</string>
++    <!-- Summary in face settings showing how many face models are currently enrolled [CHAR LIMIT=60] -->
++    <string name="security_settings_face_settings_enrolled_count">%1$d of %2$d faces enrolled</string>
++    <!-- Dialog title shown when the user removes all of their faces [CHAR LIMIT=35] -->
++    <string name="security_settings_face_settings_remove_all_dialog_title">Delete all faces?</string>
++    <!-- Dialog contents shown when the user removes all of their faces [CHAR LIMIT=NONE] -->
++    <string name="security_settings_face_settings_remove_all_dialog_details">All enrolled face models will be permanently and securely deleted.\n\nAfter deletion, you will need your PIN, pattern, or password to unlock your phone or for authentication in apps.</string>
++    <!-- Dialog contents shown when the user removes all of their faces when configured as a convenience [CHAR LIMIT=NONE] -->
++    <string name="security_settings_face_settings_remove_all_dialog_details_convenience">All enrolled face models will be permanently and securely deleted.\n\nAfter deletion, you will need your PIN, pattern, or password to unlock your phone.</string>
++    <!-- Dialog contents shown when the user removes all of their faces and a fingerprint is enrolled [CHAR LIMIT=NONE] -->
++    <string name="security_settings_face_settings_remove_all_dialog_details_fingerprint">All enrolled face models will be permanently and securely deleted.\n\nAfter deletion, you will need your fingerprint, PIN, pattern, or password to unlock your phone or for authentication in apps.</string>
++    <!-- Dialog contents shown when the user removes all of their faces when configured as a convenience and a fingerprint is enrolled [CHAR LIMIT=NONE] -->
++    <string name="security_settings_face_settings_remove_all_dialog_details_fingerprint_conv">All enrolled face models will be permanently and securely deleted.\n\nAfter deletion, you will need your fingerprint, PIN, pattern, or password to unlock your phone.</string>
+     <!-- Button text in face settings which lets the user enroll their face [CHAR LIMIT=40] -->
+     <string name="security_settings_face_settings_enroll">Set up Face Unlock</string>
+     <!-- Dialog title shown when the user removes an enrollment [CHAR LIMIT=35] -->
+diff --git a/res/xml/security_settings_face.xml b/res/xml/security_settings_face.xml
+index 9c7402d7617b81475d177b01a4b129ad39a843b7..3f42c3d53ee09e57068052db7e538bbde0a0feac 100644
+--- a/res/xml/security_settings_face.xml
++++ b/res/xml/security_settings_face.xml
+@@ -103,7 +103,7 @@
+ 
+     <com.android.settingslib.widget.LayoutPreference
+         android:key="security_settings_face_delete_faces_container"
+-        android:title="@string/security_settings_face_settings_remove_face_model"
++        android:title="@string/security_settings_face_settings_remove_all_faces"
+         android:selectable="false"
+         android:layout="@layout/face_remove_button"
+         settings:isPreferenceVisible="false"/>
+diff --git a/src/com/android/settings/biometrics/face/FaceSettings.java b/src/com/android/settings/biometrics/face/FaceSettings.java
+index 48d04a072a64c52f7bab3318449c380ca5d991a7..6b63d758bdb053e997e34d1409b28a22e296f202 100644
+--- a/src/com/android/settings/biometrics/face/FaceSettings.java
++++ b/src/com/android/settings/biometrics/face/FaceSettings.java
+@@ -549,16 +549,31 @@ public class FaceSettings extends DashboardFragment {
+     }
+ 
+     private void updateFaceAddAndRemovePreference(boolean hasEnrolled) {
++        final int enrolledCount = mFaceManager.getEnrolledFaces(mUserId).size();
++        final int maxEnrollable = getMaxEnrollableFaceCount();
++        // With multiple templates allowed, the enroll entry stays visible until the limit is
++        // reached, and the remove entry always removes every template of the user.
++        final boolean canEnrollMore = enrolledCount < maxEnrollable;
++        final String countSummary = getString(R.string.security_settings_face_settings_enrolled_count,
++                enrolledCount, maxEnrollable);
+         if (Flags.biometricsOnboardingEducation()) {
+             mFaceEnrolledCategory.setVisible(true);
+             mFaceRemoveButton.setVisible(hasEnrolled);
+-            mFaceEnrollButton.setVisible(!hasEnrolled);
++            mFaceEnrollButton.setVisible(canEnrollMore);
++            mFaceRemoveButton.setSummary(countSummary);
+         } else {
+-            mEnrollButton.setVisible(!hasEnrolled);
++            mEnrollButton.setVisible(canEnrollMore);
+             mRemoveButton.setVisible(hasEnrolled);
++            mRemoveButton.setSummary(countSummary);
+         }
+     }
+ 
++    private int getMaxEnrollableFaceCount() {
++        final int max = getPrefContext().getResources()
++                .getInteger(R.integer.suw_max_faces_enrollable);
++        return max > 0 ? max : 1;
++    }
++
+     private boolean isDisabledByAdmin() {
+         if (android.app.admin.flags.Flags.policyTransparencyRefactorEnabled()
+                 && android.app.admin.flags.Flags.setKeyguardDisabledFeaturesCoexistence()) {
+diff --git a/src/com/android/settings/biometrics/face/FaceSettingsRemoveButtonPreferenceController.java b/src/com/android/settings/biometrics/face/FaceSettingsRemoveButtonPreferenceController.java
+index ea214fdfb8d3030312f04792b7355bbc6a7e5448..979edb89d009008fdc0f72a0264015477f9d751b 100644
+--- a/src/com/android/settings/biometrics/face/FaceSettingsRemoveButtonPreferenceController.java
++++ b/src/com/android/settings/biometrics/face/FaceSettingsRemoveButtonPreferenceController.java
+@@ -52,8 +52,8 @@ import com.google.android.setupdesign.util.PartnerStyleHelper;
+ import java.util.List;
+ 
+ /**
+- * Controller for the remove button. This assumes that there is only a single face enrolled. The UI
+- * will likely change if multiple enrollments are allowed/supported.
++ * Controller for the remove button. The button removes every face enrolled for the user, since a
++ * user may enroll multiple faces and the settings surface does not identify individual templates.
+  */
+ public class FaceSettingsRemoveButtonPreferenceController extends BasePreferenceController
+         implements View.OnClickListener, Preference.OnPreferenceClickListener {
+@@ -97,15 +97,15 @@ public class FaceSettingsRemoveButtonPreferenceController extends BasePreference
+ 
+             if (hasFingerprint) {
+                 dialogMessageRes = isConvenience
+-                        ? R.string.security_settings_face_remove_dialog_details_fingerprint_conv
+-                        : R.string.security_settings_face_remove_dialog_details_fingerprint;
++                        ? R.string.security_settings_face_settings_remove_all_dialog_details_fingerprint_conv
++                        : R.string.security_settings_face_settings_remove_all_dialog_details_fingerprint;
+             } else {
+                 dialogMessageRes = isConvenience
+-                        ? R.string.security_settings_face_settings_remove_dialog_details_convenience
+-                        : R.string.security_settings_face_settings_remove_dialog_details;
++                        ? R.string.security_settings_face_settings_remove_all_dialog_details_convenience
++                        : R.string.security_settings_face_settings_remove_all_dialog_details;
+             }
+ 
+-            builder.setTitle(R.string.security_settings_face_settings_remove_dialog_title)
++            builder.setTitle(R.string.security_settings_face_settings_remove_all_dialog_title)
+                     .setMessage(dialogMessageRes)
+                     .setPositiveButton(R.string.delete, mOnClickListener)
+                     .setNegativeButton(R.string.cancel, mOnClickListener);
+@@ -165,7 +165,7 @@ public class FaceSettingsRemoveButtonPreferenceController extends BasePreference
+     private final FaceManager.RemovalCallback mRemovalCallback = new FaceManager.RemovalCallback() {
+         @Override
+         public void onRemovalError(Face face, int errMsgId, CharSequence errString) {
+-            Log.e(TAG, "Unable to remove face: " + face.getBiometricId()
++            Log.e(TAG, "Unable to remove face: " + (face != null ? face.getBiometricId() : "all")
+                     + " error: " + errMsgId + " " + errString);
+             Toast.makeText(mContext, errString, Toast.LENGTH_SHORT).show();
+             mRemoving = false;
+@@ -174,6 +174,8 @@ public class FaceSettingsRemoveButtonPreferenceController extends BasePreference
+         @Override
+         public void onRemovalSucceeded(Face face, int remaining) {
+             if (remaining == 0) {
++                // Removing all templates reports one removal per template; only the last one has
++                // remaining == 0, at which point the framework cache is already empty.
+                 final List<Face> faces = mFaceManager.getEnrolledFaces(mUserId);
+                 if (!faces.isEmpty()) {
+                     if (Flags.biometricsOnboardingEducation()) {
+@@ -206,12 +208,9 @@ public class FaceSettingsRemoveButtonPreferenceController extends BasePreference
+                     Log.e(TAG, "No faces");
+                     return;
+                 }
+-                if (faces.size() > 1) {
+-                    Log.e(TAG, "Multiple enrollments: " + faces.size());
+-                }
+ 
+-                // Remove the first/only face
+-                mFaceUpdater.remove(faces.get(0), mUserId, mRemovalCallback);
++                // Remove every template of this user in one request.
++                mFaceUpdater.removeAll(mUserId, mRemovalCallback);
+             } else {
+                 if (Flags.biometricsOnboardingEducation()) {
+                     mPreference.setEnabled(true);
+diff --git a/src/com/android/settings/biometrics/face/FaceUpdater.java b/src/com/android/settings/biometrics/face/FaceUpdater.java
+index 99d6f09fc12adcaf03792f375287439fbec27c05..55eea62b1ba4ce0250b6778d49e3dc2789d26c5d 100644
+--- a/src/com/android/settings/biometrics/face/FaceUpdater.java
++++ b/src/com/android/settings/biometrics/face/FaceUpdater.java
+@@ -97,6 +97,11 @@ public class FaceUpdater {
+         mFaceManager.remove(face, userId, new NotifyingRemovalCallback(mContext, callback));
+     }
+ 
++    /** Wrapper around the {@link FaceManager#removeAll} method. */
++    public void removeAll(int userId, FaceManager.RemovalCallback callback) {
++        mFaceManager.removeAll(userId, new NotifyingRemovalCallback(mContext, callback));
++    }
++
+     /**
+      * Decorator of the {@link FaceManager.EnrollmentCallback} class that notifies other interested
+      * parties that a face setting has changed.

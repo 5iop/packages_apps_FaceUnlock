@@ -1,0 +1,20 @@
+{
+  "frameworks/base": {
+    "base": "1ef04f03546366e85f414b6ca5306305d18aa1ef",
+    "target": "0155773f12ee586f4d98dbff5e2e68a5335e3408",
+    "tree": "3ae320c42305cd1094c8f1a833213fa213767b9a",
+    "patches": [
+      "frameworks-base/0001-base-Initial-SenseProvider-for-FaceSense-face-unlock.patch",
+      "frameworks-base/0002-base-Allow-multiple-Sense-face-templates-per-user.patch"
+    ]
+  },
+  "packages/apps/Settings": {
+    "base": "e1b8cd2dde2edd8c513362efc55a770270dce899",
+    "target": "abdcbdc28657d6694852c3ecfe6a2570849a522a",
+    "tree": "61e435f78a9902d308f234dd332b8910893b437c",
+    "patches": [
+      "settings/0001-Settings-Export-FaceEnrollFinish-activity-to-Sense.patch",
+      "settings/0002-Settings-Support-multiple-face-templates-in-Face-Unl.patch"
+    ]
+  }
+}
